@@ -30,6 +30,47 @@
                 "isDefault": true
             },
             "detail": "clang++ debug build of the active file"
+        },
+        {
+            "type": "process",
+            "label": "SysML: check model",
+            "command": "node",
+            "args": [
+                "${workspaceFolder}/tools/lspcheck.js",
+                "${workspaceFolder}/model",
+                "--defs"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            // Only the unresolved references go to the Problems panel: the SysML
+            // extension already reports the language server's errors and warnings
+            // there live, so matching those here would list them twice.
+            "problemMatcher": {
+                "owner": "sysml-lspcheck",
+                "source": "lspcheck",
+                "severity": "error",
+                "fileLocation": ["relative", "${workspaceFolder}/model"],
+                "pattern": [
+                    {
+                        "regexp": "^## defs (.+): \\d+ unresolved$",
+                        "file": 1
+                    },
+                    {
+                        "regexp": "^\\s+(\\d+):(\\d+) (Unresolved reference '[^']+')\\s+\\|",
+                        "line": 1,
+                        "column": 2,
+                        "message": 3,
+                        "loop": true
+                    }
+                ]
+            },
+            "group": "test",
+            "presentation": {
+                "reveal": "always",
+                "clear": true
+            },
+            "detail": "Validate model/*.sysml with the SysML language server and list unresolved references"
         }
     ]
 }
