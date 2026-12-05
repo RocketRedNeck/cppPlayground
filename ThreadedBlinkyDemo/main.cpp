@@ -93,6 +93,7 @@ struct Managed final : T
         T::signal_ready();
     }
 
+    // This will mutate to a virtual destructor as needed
     ~Managed()
     {
         T::request_stop();
