@@ -7,23 +7,24 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
-// A C++17 stand-in for C++20's std::osyncstream.
-//
-// Usage:  SyncOut{} << "VirtualBlink" << ++n << "\n";
-//
-// The temporary collects the whole statement into a private buffer and writes
-// it to the target stream in one piece, under a shared lock, when it is
-// destroyed at the end of the full-expression. Other threads' output can land
-// before or after the line, but never inside it.
-//
-// Why not a std::ostream subclass that locks inside operator<<? Because the
-// interleaving happens BETWEEN the << calls of one statement; a per-call lock
-// is released between them, so the statement would still be split.
-//
-// Caveat: std::endl / std::flush flush the private buffer, not the target
-// stream. The target is written (but not flushed) when the statement ends.
+/// \brief A C++17 stand-in for C++20's std::osyncstream.
+///
+/// \details Usage:  SyncOut{} << "some string goes here" << std::endl;
+///
+/// The temporary collects the whole statement into a private buffer and writes
+/// it to the target stream in one piece, under a shared lock, when it is
+/// destroyed at the end of the full-expression. Other threads' output can land
+/// before or after the line, but never inside it.
+///
+/// Why not a std::ostream subclass that locks inside operator<<? Because the
+/// interleaving happens BETWEEN the << calls of one statement; a per-call lock
+/// is released between them, so the statement would still be split.
+///
+/// <b>Caveat:</b> std::endl / std::flush flush the private buffer, not the target
+/// stream. The target is written (but not flushed) when the statement ends.
 class SyncOut
 {
 public:
@@ -67,22 +68,101 @@ private:
     std::ostringstream buf_;
 };
 
-// The leaf layer that brackets a timer's working life.
+//==============================================================================
+// Periodic worker-thread timers: VirtualTimer and CrtpTimer
+//==============================================================================
 //
-// Usage:  Managed<VirtualBlinky> vb(500);
+// WHAT THEY DO
+//   Each timer owns one worker thread. The thread calls the leaf class's
+//   tick() every interval_ms until the timer is destroyed or tick() returns
+//   false. Typical uses: blinking an LED, a heartbeat or watchdog kick,
+//   polling a sensor or queue, periodic status output. Anything small that
+//   should run on a fixed cadence alongside the main program.
 //
-// Because this class is always the most-derived type (it is final):
-//   - its constructor BODY runs only after T and all of T's bases are fully
-//     built, so signal_ready() can never release the worker too early;
-//   - its destructor runs BEFORE T's destructor, so request_stop() always
-//     happens while T is still fully alive (vptr intact, members valid).
-// Leaf classes therefore need no start/stop calls of their own, and adding
-// another level of derivation (Managed<MyBlinky>, MyBlinky : VirtualBlinky)
-// stays correct automatically.
+// THE PIECES
+//   VirtualTimer / CrtpTimer   The engine: thread, start gate, pacing, stop.
+//                              Two implementations of the same behavior.
+//   VirtualBlinky / CrtpBlinky Example leaf classes. A leaf supplies only
+//                              `bool tick()`: return true to keep going,
+//                              false to stop the timer from inside.
+//   Managed<Leaf>              The only way to create a timer. It is the
+//                              most-derived class, so it starts the worker
+//                              after the whole object is built and stops it
+//                              before any of it is torn down.
+//   SyncOut                    Writes one whole statement to a stream at a
+//                              time, so output from several threads can't
+//                              interleave mid-line.
 //
-// If T's constructor throws, this constructor body never runs, so the worker
-// is never released; the base destructor's request_stop() then wakes it from
-// the start gate and it exits without ever calling tick().
+// LIFETIME GUARANTEES (provided by Managed + the start gate)
+//   - tick() never runs before the leaf is fully constructed.
+//   - tick() never runs after the leaf's destructor has begun.
+//   - Destruction returns promptly; it doesn't wait out the interval.
+//   - If a leaf constructor throws, the worker exits without ever ticking,
+//     and nothing hangs.
+//
+// USAGE RULES
+//   - Create timers only as Managed<Leaf>(args...). Leaf constructors are
+//     protected to enforce this.
+//   - tick() runs with the timer's mutex held, so keep it short.
+//   - signal_ready() and request_stop() can't be called from outside the
+//     class hierarchy; Managed calls them. (Private + friend Managed in
+//     VirtualTimer; protected in CrtpTimer, see the comments there.)
+//   - To stop from inside tick(), return false. (A CRTP leaf can also call
+//     request_stop() from tick(), since it's protected there; that is safe,
+//     because request_stop() detects being called on the worker thread.)
+//     Do NOT destroy the timer from tick(): the destructor would try to
+//     join the calling thread.
+//
+// VIRTUAL vs CRTP
+//
+//   Aspect                 | VirtualTimer               | CrtpTimer
+//   -----------------------+----------------------------+-----------------------------
+//   tick() dispatch        | Runtime, through the       | Compile time: a direct call,
+//                          | vtable; usually not inlined| can be inlined
+//   Per-object overhead    | One vptr (small next to    | None
+//                          | the thread/mutex/cv)       |
+//   Common base type       | Yes: hold any timer as     | No: each CrtpTimer<X> is a
+//                          | std::unique_ptr<VirtualTimer>| distinct, unrelated type
+//   Delete via base ptr    | Supported (virtual dtor)   | Compile error (protected
+//                          |                            | non-virtual dtor), by design
+//   Code generated         | One copy of the engine     | One copy per leaf type
+//   Implementation can     | Yes (.cpp, stable ABI)     | No, must live in a header
+//   be hidden              |                            |
+//   Missing/misspelled     | Caught at the declaration  | Caught only when a timer is
+//   tick()                 | (`override`)               | instantiated; a static_assert
+//                          |                            | makes it one clear error
+//   If the lifetime rules  | Usually a loud crash       | Silent undefined behavior
+//   are broken anyway      | ("pure virtual call")      |
+//   Guarding against       | Mostly free: an abstract   | Takes deliberate idioms:
+//   misuse                 | base can't be constructed  | private ctor + friend Derived,
+//                          |                            | protected non-virtual dtors
+//   Readability            | Familiar to most C++ devs  | Idiom-heavy; needs explaining
+//
+// WHICH TO CHOOSE
+//   Virtual: when timers must be stored or passed around through one common
+//   interface (containers of mixed timers, plugins, choosing the type at
+//   runtime, library/ABI boundaries).
+//   CRTP: when the concrete type is known at compile time and you want no
+//   vtable and an inlinable tick(), e.g. embedded targets or a hot tick().
+//   At a 500ms interval the dispatch cost is irrelevant. The choice is about
+//   design (runtime flexibility vs static binding), not speed.
+//==============================================================================
+
+/// \brief The leaf layer that brackets a timer's working life.
+/// \details Usage:  Managed<VirtualBlinky> vb(500);
+///
+/// Because this class is always the most-derived type (it is final):
+///   - its constructor BODY runs only after T and all of T's bases are fully
+///     built, so signal_ready() can never release the worker too early;
+///   - its destructor runs BEFORE T's destructor, so request_stop() always
+///     happens while T is still fully alive (vptr intact, members valid).
+/// Leaf classes therefore need no start/stop calls of their own, and adding
+/// another level of derivation (Managed<MyBlinky>, MyBlinky : VirtualBlinky)
+/// stays correct automatically.
+///
+/// If T's constructor throws, this constructor body never runs, so the worker
+/// is never released; the base destructor's request_stop() then wakes it from
+/// the start gate and it exits without ever calling tick().
 template <typename T>
 struct Managed final : T
 {
@@ -100,6 +180,16 @@ struct Managed final : T
     }
 };
 
+/// @brief Virtual Timer base
+/// @details Derived classes add their own `tick` override
+/// to run a periodic behavior upon construction. The `tick` behavior is allowed
+/// to access members without fear of race conditions around the
+/// thread start/stop boundaries when the derived class is wrapped
+/// in the \ref Managed template; this \ref Managed template ensures
+/// that the ready signal is raised only at completion of the
+/// constructor and signals stop as soon as destruction begins
+/// (this ensures that the thread is stopped before the destructor
+/// completes)
 struct VirtualTimer
 {
     int interval_ms{0};
@@ -150,9 +240,22 @@ protected:
         });
     }
 
-public:
-    // Once this returns, any tick() in progress has finished and the worker
-    // will not call tick() again.
+private:
+    // Start/stop control is private, and Managed<T> is the only friend, so
+    // only Managed can open the start gate or stop the worker. Protected would
+    // NOT be enough: any intermediate class could then call signal_ready()
+    // from its own constructor and release the worker before a more-derived
+    // class is built -> pure virtual call. (Friending Managed exposes nothing
+    // else harmful: the constructor is protected anyway and
+    // Managed<VirtualTimer> is abstract.)
+    template <typename> friend struct Managed;
+
+    // Safe to call from any thread, including the worker itself (from tick()).
+    //
+    // From another thread: once this returns, any tick() in progress has
+    // finished and the worker will not call tick() again.
+    // From the worker (inside tick()): the current tick() finishes normally,
+    // and the worker exits right after it without waiting out the interval.
     //
     // Order matters:
     //   1. Set stop FIRST, outside the lock. The worker checks it (in the
@@ -160,13 +263,23 @@ public:
     //      releasing m on its own. Taking the lock first instead can starve:
     //      with a short interval the worker holds m almost continuously and
     //      std::mutex is not fair, so we may never get in to set stop.
-    //   2. Then acquire m as a barrier. We can only get it while the worker
-    //      is parked or gone, so any tick() that started before step 1 has
-    //      finished. Any later check of stop will see true.
-    //   3. Notify so a parked worker wakes now rather than at its timeout.
+    //   2. If we ARE the worker, stop here. We already hold m (tick() runs
+    //      under it), so locking it again would be UB; and there is nothing
+    //      to wait for or wake, since the very next thing the worker does is
+    //      check stop. Reading `worker` here is race-free: the worker only
+    //      runs tick() after passing the start gate, and the gate is opened
+    //      (under m) after the constructor has finished assigning `worker`.
+    //   3. Otherwise acquire m as a barrier. We can only get it while the
+    //      worker is parked or gone, so any tick() that started before step 1
+    //      has finished. Any later check of stop will see true.
+    //   4. Notify so a parked worker wakes now rather than at its timeout.
     void request_stop()
     {
         stop = true;
+        if (std::this_thread::get_id() == worker.get_id())
+        {
+            return;
+        }
         {
             std::lock_guard<std::mutex> lk(m);
         }
@@ -185,6 +298,7 @@ public:
         cv.notify_all();
     }
 
+public:
     virtual ~VirtualTimer()
     {
         // NOTE: by the time this runs, the derived destructors have finished
@@ -209,6 +323,10 @@ public:
     bool virtual tick() = 0;
 };
 
+/// @brief Implementation of a timed "blink"
+/// @details Implements the `tick` to be called on
+/// the indicated interval that begins as soon as
+/// the constructor completes
 struct VirtualBlinky : VirtualTimer
 {
 protected:
@@ -235,6 +353,9 @@ public:
     }
 };
 
+/// @brief CRTP helper class
+/// @tparam DerivedType The derived type as a the CRTP target
+/// @tparam CrtpType Faciliate multi-level derivations with unique type as needed
 template <typename DerivedType, typename CrtpType = DerivedType>
 struct Crtp
 {
@@ -247,6 +368,41 @@ protected:
     DerivedType const&& derived() const { return static_cast<DerivedType const&>(*this); }
 };
 
+// Compile-time checks for what CrtpTimer<Derived> requires of Derived: a
+// public, no-argument `bool tick()`. (C++17 detection idiom; in C++20 this
+// would be a concept.)
+//
+// Access is checked from here, outside Derived, so a private or protected
+// tick() counts as "not callable", exactly as it would be for CrtpTimer.
+namespace crtp_detail
+{
+    // Is `t.tick()` a valid expression for a T& t?
+    template <typename T, typename = void>
+    struct has_callable_tick : std::false_type {};
+
+    template <typename T>
+    struct has_callable_tick<T, std::void_t<decltype(std::declval<T&>().tick())>>
+        : std::true_type {};
+
+    // ...and does it return exactly bool? (Only meaningful if callable.)
+    template <typename T, typename = void>
+    struct tick_returns_bool : std::false_type {};
+
+    template <typename T>
+    struct tick_returns_bool<T, std::void_t<decltype(std::declval<T&>().tick())>>
+        : std::is_same<decltype(std::declval<T&>().tick()), bool> {};
+}
+
+/// @brief CRTP Timer base
+/// @details Derived classes add their own `tick` "override"
+/// to run a periodic behavior upon construction. The `tick` behavior is allowed
+/// to access members without fear of race conditions around the
+/// thread start/stop boundaries when the derived class is wrapped
+/// in the \ref Managed template; this \ref Managed template ensures
+/// that the ready signal is raised only at completion of the
+/// constructor and signals stop as soon as destruction begins
+/// (this ensures that the thread is stopped before the destructor
+/// completes)
 template <typename Derived>
 struct CrtpTimer : Crtp<Derived>
 {
@@ -280,7 +436,7 @@ private:
 
             while (!this->stop)
             {
-                if (this->derived().tick())
+                if (this->call_tick())
                 {
                     // Releases m while parked; returns early if request_stop() notifies.
                     cv.wait_for(lk, std::chrono::milliseconds(this->interval_ms),
@@ -294,9 +450,63 @@ private:
         });
     }
 
-public:
-    // Once this returns, any tick() in progress has finished and the worker
-    // will not call tick() again.
+    // The worker's only route to Derived::tick().
+    //
+    // The static_asserts turn a missing, misspelled, inaccessible or
+    // wrongly-typed tick() into one error that states the requirement and
+    // names Derived. The `if constexpr` keeps the real call out of the
+    // instantiation when it would be ill-formed, so the compiler doesn't
+    // ALSO report the raw "no member named 'tick'" error from inside the
+    // worker lambda.
+    //
+    // These checks live in a member function body, not the class body,
+    // because Derived is still incomplete when CrtpTimer<Derived> itself is
+    // instantiated (it's Derived's own base); by the time this body is
+    // instantiated, Derived is complete.
+    bool call_tick()
+    {
+        constexpr bool callable = crtp_detail::has_callable_tick<Derived>::value;
+        constexpr bool returns_bool = crtp_detail::tick_returns_bool<Derived>::value;
+
+        static_assert(callable,
+            "CrtpTimer<Derived>: Derived must declare a PUBLIC, no-argument "
+            "`bool tick()` (missing, misspelled, private/protected, or takes "
+            "arguments).");
+        static_assert(!callable || returns_bool,
+            "CrtpTimer<Derived>: Derived::tick() must return bool "
+            "(true = keep ticking, false = stop).");
+
+        if constexpr (callable && returns_bool)
+        {
+            return this->derived().tick();
+        }
+        else
+        {
+            return false;   // never runs: the program doesn't compile
+        }
+    }
+
+protected:
+    // Start/stop control is protected rather than private + friend Managed
+    // (as in VirtualTimer). Friendship can't be limited to selected members:
+    // friending Managed here would also open the private constructor to
+    // Managed<CrtpTimer<X>>, reintroducing that UB. Protected still blocks all
+    // outside callers, and Managed<T> reaches these as a derived class.
+    //
+    // What protected allows (as does `friend Derived`): the CRTP leaf, and
+    // anything derived from it, can call these.
+    //   - signal_ready() early is harmless here: derived() and tick() bind
+    //     statically to Derived, whose members are already built by the time
+    //     its constructor body runs.
+    //   - request_stop() from inside tick() is also safe: it detects that it
+    //     is running on the worker and skips the lock (see below).
+
+    // Safe to call from any thread, including the worker itself (from tick()).
+    //
+    // From another thread: once this returns, any tick() in progress has
+    // finished and the worker will not call tick() again.
+    // From the worker (inside tick()): the current tick() finishes normally,
+    // and the worker exits right after it without waiting out the interval.
     //
     // Order matters:
     //   1. Set stop FIRST, outside the lock. The worker checks it (in the
@@ -304,13 +514,23 @@ public:
     //      releasing m on its own. Taking the lock first instead can starve:
     //      with a short interval the worker holds m almost continuously and
     //      std::mutex is not fair, so we may never get in to set stop.
-    //   2. Then acquire m as a barrier. We can only get it while the worker
-    //      is parked or gone, so any tick() that started before step 1 has
-    //      finished. Any later check of stop will see true.
-    //   3. Notify so a parked worker wakes now rather than at its timeout.
+    //   2. If we ARE the worker, stop here. We already hold m (tick() runs
+    //      under it), so locking it again would be UB; and there is nothing
+    //      to wait for or wake, since the very next thing the worker does is
+    //      check stop. Reading `worker` here is race-free: the worker only
+    //      runs tick() after passing the start gate, and the gate is opened
+    //      (under m) after the constructor has finished assigning `worker`.
+    //   3. Otherwise acquire m as a barrier. We can only get it while the
+    //      worker is parked or gone, so any tick() that started before step 1
+    //      has finished. Any later check of stop will see true.
+    //   4. Notify so a parked worker wakes now rather than at its timeout.
     void request_stop()
     {
         stop = true;
+        if (std::this_thread::get_id() == worker.get_id())
+        {
+            return;
+        }
         {
             std::lock_guard<std::mutex> lk(m);
         }
@@ -419,13 +639,50 @@ int main()
 
     // Wrong CRTP template argument (copy-paste bug): private constructor.
     // Without that, derived() would cast a Typo to a CrtpBlinky: UB.
-    // DOES NOT COMPILE: struct Typo : CrtpTimer<CrtpBlinky> { Typo() : CrtpTimer(500) {} void tick() {} } typo;
+    // DOES NOT COMPILE: struct Typo : CrtpTimer<CrtpBlinky> { Typo() : CrtpTimer(500) {} bool tick() { return true; } } typo;
+
+    // CRTP leaf without a usable `bool tick()`: CrtpTimer::call_tick()'s
+    // static_asserts report ONE error stating the requirement, instead of a
+    // raw "no member named 'tick'" from inside the worker lambda.
+    // Missing/misspelled, private/protected, or taking arguments:
+    // DOES NOT COMPILE: struct Tock : CrtpTimer<Tock> { Tock() : CrtpTimer(500) {} bool tock() { return true; } }; Managed<Tock> tock;
+    // Wrong return type (void here; int etc. are rejected too):
+    // DOES NOT COMPILE: struct VoidTick : CrtpTimer<VoidTick> { VoidTick() : CrtpTimer(500) {} void tick() {} }; Managed<VoidTick> void_tick;
 
     // Owning a CRTP timer through its base: protected non-virtual destructors.
     // Without that, delete would skip ~Managed and ~CrtpBlinky: UB, and the
     // shutdown race Managed prevents would be back.
     // DOES NOT COMPILE: std::unique_ptr<CrtpTimer<CrtpBlinky>> owned_ct = std::make_unique<Managed<CrtpBlinky>>(500);
     // DOES NOT COMPILE: std::unique_ptr<Crtp<CrtpBlinky>> owned_crtp = std::make_unique<Managed<CrtpBlinky>>(500);
+
+    // Start/stop from outside: private (VirtualTimer) / protected (CrtpTimer).
+    // DOES NOT COMPILE: vb.signal_ready();
+    // DOES NOT COMPILE: vb.request_stop();
+    // DOES NOT COMPILE: cb.signal_ready();
+    // DOES NOT COMPILE: cb.request_stop();
+
+    // An intermediate class opening the gate from its own constructor: private.
+    // Without that, Managed<SomeLeaf> of a class derived from EarlyStart would
+    // tick before SomeLeaf is built, a pure virtual call (verified: 0xC0000409).
+    // DOES NOT COMPILE: struct EarlyStart : VirtualTimer { EarlyStart() : VirtualTimer(500) { signal_ready(); } };
+
+    // Stopping from inside a virtual tick(): private, so a virtual leaf uses
+    // `return false` instead. (The call itself would be safe now; it's
+    // rejected only because Managed is the sole caller in VirtualTimer.)
+    // DOES NOT COMPILE: struct SelfStop : VirtualTimer { SelfStop() : VirtualTimer(500) {} bool tick() override { request_stop(); return true; } };
+
+    // CRTP gap, for contrast: start/stop are protected in CrtpTimer (see the
+    // comment there for why not private + friend), so the CRTP leaf can call
+    // them and these two DO compile, and both are safe.
+    //   - Opening the gate from the leaf's own constructor body is harmless:
+    //     the leaf's members are already built, and derived()/tick() bind
+    //     statically to the leaf.
+    // COMPILES OK: struct EarlyCrtp : CrtpTimer<EarlyCrtp> { EarlyCrtp() : CrtpTimer(500) { signal_ready(); } bool tick() { return true; } };
+    //   - Stopping from inside tick() is also safe: request_stop() sees it is
+    //     on the worker thread and only sets stop. This ticks once, then the
+    //     worker exits. (Before request_stop() was worker-safe, this re-locked
+    //     the worker's own mutex: UB, which MSVC turned into std::terminate.)
+    // COMPILES OK: struct SelfStopCrtp : CrtpTimer<SelfStopCrtp> { SelfStopCrtp() : CrtpTimer(50) {} bool tick() { request_stop(); return true; } }; Managed<SelfStopCrtp> self_stop;
 
     // For contrast, this DOES compile and is correct: ~VirtualTimer is virtual,
     // so ~Managed<VirtualBlinky> is too, and request_stop() runs at the right
