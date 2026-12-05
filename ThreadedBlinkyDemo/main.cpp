@@ -135,10 +135,16 @@ protected:
                 // the ctor context it is still subject to the race condition
                 // so we have to guard the internal behaviors until AFTER the
                 // derived ctor is complete.
-                this->tick();
-                // Releases m while parked; returns early if request_stop() notifies.
-                cv.wait_for(lk, std::chrono::milliseconds(this->interval_ms),
-                            [this] { return this->stop.load(); });
+                if (this->tick())
+                {
+                    // Releases m while parked; returns early if request_stop() notifies.
+                    cv.wait_for(lk, std::chrono::milliseconds(this->interval_ms),
+                                [this] { return this->stop.load(); });
+                }
+                else
+                {
+                    this->stop = true;
+                }
             }
         });
     }
@@ -198,7 +204,8 @@ public:
         }
     }
 
-    void virtual tick() = 0;
+    // Return `true` to keep ticking, `false` to stop the thread
+    bool virtual tick() = 0;
 };
 
 struct VirtualBlinky : VirtualTimer
@@ -215,12 +222,15 @@ protected:
     // only points where they are safe.
 
 public:
-    void tick() override
+    bool tick() override
     {
         static int n{0};
         static bool on{ false };
         on = !on;
         SyncOut{} << "VirtualBlink_" << (on ? "ON_" : "off_") << ++n << "\n";
+
+        // Just keep ticking, no autostop for this example
+        return true;
     }
 };
 
@@ -269,10 +279,16 @@ private:
 
             while (!this->stop)
             {
-                this->derived().tick();
-                // Releases m while parked; returns early if request_stop() notifies.
-                cv.wait_for(lk, std::chrono::milliseconds(this->interval_ms),
-                            [this] { return this->stop.load(); });
+                if (this->derived().tick())
+                {
+                    // Releases m while parked; returns early if request_stop() notifies.
+                    cv.wait_for(lk, std::chrono::milliseconds(this->interval_ms),
+                                [this] { return this->stop.load(); });
+                }
+                else
+                {
+                    this->stop = true;
+                }
             }
         });
     }
@@ -351,12 +367,15 @@ protected:
 
 public:
     // Public: CrtpTimer calls it through derived(), from outside this class.
-    void tick()
+    bool tick()
     {
         static int n{0};
         static bool on{ true };
         on = !on;
         SyncOut{} << "CrtpBlink_" << (on ? "ON_" : "off_") << ++n << "\n";
+
+        // Just keep ticking, no autostop for this example
+        return true;
     }        
 };
 
