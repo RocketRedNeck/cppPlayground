@@ -11,6 +11,8 @@
                 "-std=c++17",
                 "-Wall",
                 "-Wextra",
+                "-Wdocumentation",
+                "-Wdocumentation-unknown-command",
                 "-g",
                 "-gcodeview",
                 "${file}",

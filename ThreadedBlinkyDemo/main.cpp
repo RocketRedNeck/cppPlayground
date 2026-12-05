@@ -200,9 +200,9 @@ struct VirtualTimer
     std::thread worker;         // declared last: started after m/cv exist, joined before they die
 
 protected:
-    // Protected to document "base class only". This is a formality here: the
-    // pure virtual tick() already makes VirtualTimer (and Managed<VirtualTimer>)
-    // abstract, so neither could be constructed anyway.
+    /// \details Protected to document "base class only". This is a formality here: the
+    /// pure virtual tick() already makes VirtualTimer (and Managed<VirtualTimer>)
+    /// abstract, so neither could be constructed anyway.
     VirtualTimer(int interval_ms)
         : interval_ms(interval_ms)
     {
@@ -241,38 +241,39 @@ protected:
     }
 
 private:
-    // Start/stop control is private, and Managed<T> is the only friend, so
-    // only Managed can open the start gate or stop the worker. Protected would
-    // NOT be enough: any intermediate class could then call signal_ready()
-    // from its own constructor and release the worker before a more-derived
-    // class is built -> pure virtual call. (Friending Managed exposes nothing
-    // else harmful: the constructor is protected anyway and
-    // Managed<VirtualTimer> is abstract.)
+    /// Start/stop control is private, and Managed<T> is the only friend, so
+    /// only Managed can open the start gate or stop the worker. Protected would
+    /// NOT be enough: any intermediate class could then call signal_ready()
+    /// from its own constructor and release the worker before a more-derived
+    /// class is built -> pure virtual call. (Friending Managed exposes nothing
+    /// else harmful: the constructor is protected anyway and
+    /// Managed<VirtualTimer> is abstract.)
     template <typename> friend struct Managed;
 
-    // Safe to call from any thread, including the worker itself (from tick()).
-    //
-    // From another thread: once this returns, any tick() in progress has
-    // finished and the worker will not call tick() again.
-    // From the worker (inside tick()): the current tick() finishes normally,
-    // and the worker exits right after it without waiting out the interval.
-    //
-    // Order matters:
-    //   1. Set stop FIRST, outside the lock. The worker checks it (in the
-    //      wait_for predicate) right after each tick() and exits the loop,
-    //      releasing m on its own. Taking the lock first instead can starve:
-    //      with a short interval the worker holds m almost continuously and
-    //      std::mutex is not fair, so we may never get in to set stop.
-    //   2. If we ARE the worker, stop here. We already hold m (tick() runs
-    //      under it), so locking it again would be UB; and there is nothing
-    //      to wait for or wake, since the very next thing the worker does is
-    //      check stop. Reading `worker` here is race-free: the worker only
-    //      runs tick() after passing the start gate, and the gate is opened
-    //      (under m) after the constructor has finished assigning `worker`.
-    //   3. Otherwise acquire m as a barrier. We can only get it while the
-    //      worker is parked or gone, so any tick() that started before step 1
-    //      has finished. Any later check of stop will see true.
-    //   4. Notify so a parked worker wakes now rather than at its timeout.
+    /// \brief Safe stop request from any thread, including the worker itself (from tick()).
+    ///
+    /// \details Safe stop request from any thread, including the worker itself (from tick()).
+    /// From another thread: once this returns, any tick() in progress has
+    /// finished and the worker will not call tick() again.
+    /// From the worker (inside tick()): the current tick() finishes normally,
+    /// and the worker exits right after it without waiting out the interval.
+    ///
+    /// Order matters:
+    ///   1. Set stop FIRST, outside the lock. The worker checks it (in the
+    ///      wait_for predicate) right after each tick() and exits the loop,
+    ///      releasing m on its own. Taking the lock first instead can starve:
+    ///      with a short interval the worker holds m almost continuously and
+    ///      std::mutex is not fair, so we may never get in to set stop.
+    ///   2. If we ARE the worker, stop here. We already hold m (tick() runs
+    ///      under it), so locking it again would be UB; and there is nothing
+    ///      to wait for or wake, since the very next thing the worker does is
+    ///      check stop. Reading `worker` here is race-free: the worker only
+    ///      runs tick() after passing the start gate, and the gate is opened
+    ///      (under m) after the constructor has finished assigning `worker`.
+    ///   3. Otherwise acquire m as a barrier. We can only get it while the
+    ///      worker is parked or gone, so any tick() that started before step 1
+    ///      has finished. Any later check of stop will see true.
+    ///   4. Notify so a parked worker wakes now rather than at its timeout.
     void request_stop()
     {
         stop = true;
@@ -286,9 +287,10 @@ private:
         cv.notify_all();
     }
 
-    // Releases the start gate. Called by Managed<T> once the whole object
-    // is built. Taking the lock first is safe here (unlike request_stop):
-    // the worker is parked or not yet started, so it isn't holding m.
+    /// \brief Releases the start gate.
+    /// \details Releases the start gate. Called by Managed<T> once the whole object
+    /// is built. Taking the lock first is safe here (unlike request_stop):
+    /// the worker is parked or not yet started, so it isn't holding m.
     void signal_ready()
     {
         {
@@ -319,7 +321,18 @@ public:
         }
     }
 
-    // Return `true` to keep ticking, `false` to stop the thread
+    /// \details The operation to perform at each timer tick event;
+    /// derived classes must provide this; the derived behavior
+    /// will begin as soon as the ctor is complete and repeat at
+    /// the requested interval, within the timing limits of the underlying
+    /// operating environment as handled by condition_variable wait semantics.
+    ///
+    /// \note the `tick` may access class members without race worry of
+    /// race conditions when the derived timer is wrapped as a \ref Managed
+    /// class (this is what keeps the access well ordered across the thread
+    /// controlling the lifetime and the worker thread itself.)
+    ///
+    /// \return `true` to keep ticking, `false` to stop the thread
     bool virtual tick() = 0;
 };
 
