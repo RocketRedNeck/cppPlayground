@@ -10,7 +10,7 @@
 ///   should run on a fixed cadence alongside the main program.
 ///
 /// THE PIECES
-///   VirtualTimer / CrtpTimer   The engine: thread, start gate, pacing, stop.
+///   VirtualTimer / CrtpTimer   The engine: thread, start gate, cadence, stop.
 ///                              Two implementations of the same behavior.
 ///   VirtualBlinky / CrtpBlinky Example leaf classes. A leaf supplies only
 ///                              `bool tick()`: return true to keep going,
@@ -83,7 +83,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <iostream>
-#include <memory>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -200,10 +199,18 @@ struct VirtualTimer
     std::thread worker;         // declared last: started after m/cv exist, joined before they die
 
 protected:
-    /// \details Protected to document "base class only". This is a formality here: the
-    /// pure virtual tick() already makes VirtualTimer (and Managed<VirtualTimer>)
-    /// abstract, so neither could be constructed anyway.
-    VirtualTimer(int interval_ms)
+    /// \details Construction of a VirtualTimer starts a worker thread as soon
+    /// as construction via the \ref Managed derived instance signals it is
+    /// ready. The worker thread will call the user-defined tick() every interval
+    /// until a stop is requested.
+    ///
+    /// \note This constructor is protected to document "base class only".
+    /// This is a formality here: the pure virtual tick() already makes classes
+    /// like VirtualTimer (and Managed<VirtualTimer>) abstract, so neither base could
+    /// be constructed directly anyway.
+    ///
+    /// \param[in] interval_ms The tick interval in millis
+    VirtualTimer(const int interval_ms)
         : interval_ms(interval_ms)
     {
         // Start the blinking in a separate thread
@@ -241,7 +248,7 @@ protected:
     }
 
 private:
-    /// Start/stop control is private, and Managed<T> is the only friend, so
+    /// \details Start/stop control is private, and Managed<T> is the only friend, so
     /// only Managed can open the start gate or stop the worker. Protected would
     /// NOT be enough: any intermediate class could then call signal_ready()
     /// from its own constructor and release the worker before a more-derived
@@ -343,10 +350,18 @@ public:
 struct VirtualBlinky : VirtualTimer
 {
 protected:
-    // Protected so the only way to create one is Managed<VirtualBlinky> (or
-    // Managed<SomethingDerivedFromVirtualBlinky>). A bare VirtualBlinky would
-    // never be released from the start gate and would silently never tick.
-    VirtualBlinky(int interval_ms)
+    /// \details Construction of a VirtualTimer starts a worker thread as soon
+    /// as construction via the \ref Managed derived instance signals it is
+    /// ready. The worker thread will call the user-defined tick() every interval
+    /// until a stop is requested.
+    ///
+    /// \note This constructor is protected so the only way to create one is
+    /// via `Managed<VirtualBlinky>` (or `Managed<SomethingDerivedFromVirtualBlinky>`).
+    /// A bare `VirtualBlinky` would never be released from the start gate and
+    /// would silently never tick.
+    ///
+    /// \param[in] interval_ms The tick interval in millis
+    VirtualBlinky(const int interval_ms)
         : VirtualTimer(interval_ms)
     {}
 
@@ -354,6 +369,8 @@ protected:
     // only points where they are safe.
 
 public:
+    /// \brief user-defined tick function
+    /// \details VirtualTimer calls it via the usual virtual dispatch
     bool tick() override
     {
         static int n{0};
@@ -381,12 +398,12 @@ protected:
     DerivedType const&& derived() const { return static_cast<DerivedType const&>(*this); }
 };
 
-// Compile-time checks for what CrtpTimer<Derived> requires of Derived: a
-// public, no-argument `bool tick()`. (C++17 detection idiom; in C++20 this
-// would be a concept.)
-//
-// Access is checked from here, outside Derived, so a private or protected
-// tick() counts as "not callable", exactly as it would be for CrtpTimer.
+/// Compile-time checks for what CrtpTimer<Derived> requires of Derived: a
+/// public, no-argument `bool tick()`. (C++17 detection idiom; in C++20 this
+/// would be a concept.)
+///
+/// Access is checked from here, outside Derived, so a private or protected
+/// tick() counts as "not callable", exactly as it would be for CrtpTimer.
 namespace crtp_detail
 {
     // Is `t.tick()` a valid expression for a T& t?
@@ -463,19 +480,19 @@ private:
         });
     }
 
-    // The worker's only route to Derived::tick().
-    //
-    // The static_asserts turn a missing, misspelled, inaccessible or
-    // wrongly-typed tick() into one error that states the requirement and
-    // names Derived. The `if constexpr` keeps the real call out of the
-    // instantiation when it would be ill-formed, so the compiler doesn't
-    // ALSO report the raw "no member named 'tick'" error from inside the
-    // worker lambda.
-    //
-    // These checks live in a member function body, not the class body,
-    // because Derived is still incomplete when CrtpTimer<Derived> itself is
-    // instantiated (it's Derived's own base); by the time this body is
-    // instantiated, Derived is complete.
+    /// \brief The worker's only route to Derived::tick().
+    ///
+    /// \details The static_asserts turn a missing, misspelled, inaccessible or
+    /// wrongly-typed tick() into one error that states the requirement and
+    /// names Derived. The `if constexpr` keeps the real call out of the
+    /// instantiation when it would be ill-formed, so the compiler doesn't
+    /// ALSO report the raw "no member named 'tick'" error from inside the
+    /// worker lambda.
+    ///
+    /// These checks live in a member function body, not the class body,
+    /// because Derived is still incomplete when CrtpTimer<Derived> itself is
+    /// instantiated (it's Derived's own base); by the time this body is
+    /// instantiated, Derived is complete.
     bool call_tick()
     {
         constexpr bool callable = crtp_detail::has_callable_tick<Derived>::value;
@@ -550,8 +567,8 @@ protected:
         cv.notify_all();
     }
 
-    // Releases the start gate. Called by Managed<T> once the whole object
-    // is built. See VirtualTimer::signal_ready.
+    /// Releases the start gate. Called by Managed<T> once the whole object
+    /// is built.
     void signal_ready()
     {
         {
@@ -562,20 +579,19 @@ protected:
     }
 
 protected:
-    // Protected and non-virtual (the CRTP half of "a base destructor is either
-    // public+virtual or protected+non-virtual"). Deleting a Managed<CrtpBlinky>
-    // through a CrtpTimer<CrtpBlinky>* would skip ~Managed and ~CrtpBlinky
-    // reintroducing the exact shutdown race Managed exists to prevent. This
-    // turns that into a compile error. Managed, as a derived class, can still
-    // call it. Making it virtual instead would add a vtable to every CRTP
-    // timer, which is what CRTP is meant to avoid.
+    /// \details Protected and non-virtual (the CRTP half of "a base destructor is either
+    /// public+virtual or protected+non-virtual"). Deleting a Managed<CrtpBlinky>
+    /// through a CrtpTimer<CrtpBlinky>* would skip ~Managed and ~CrtpBlinky
+    /// reintroducing the exact shutdown race Managed exists to prevent. This
+    /// turns that into a compile error. Managed, as a derived class, can still
+    /// call it. Making it virtual instead would add a vtable to every CRTP
+    /// timer, which is what CRTP is meant to avoid.
     ~CrtpTimer()
     {
-        // Same reasoning as ~VirtualTimer: by now ~Managed<T> has already
-        // stopped the worker while Derived was alive, or construction failed
-        // and the worker never left the start gate. Without that, a late
-        // derived().tick() would run on an already-destroyed Derived, and
-        // with no vtable nothing would trap; it would just be silent UB.
+        // By now ~Managed<T> has already stopped the worker while Derived was
+        // alive, or construction failed and the worker never left the start gate.
+        // Without that, a late derived().tick() would run on an already-destroyed
+        // Derived, and with no vtable nothing would trap; it would just be silent UB.
         request_stop();
 
         // NOTE: The call to joinable is not strictly necessary in all cases.
@@ -591,8 +607,7 @@ protected:
 struct CrtpBlinky : CrtpTimer<CrtpBlinky>
 {
 protected:
-    // Protected so the only way to create one is Managed<CrtpBlinky>.
-    // See VirtualBlinky.
+    /// Protected so the only way to create one is Managed<CrtpBlinky>.
     CrtpBlinky(int interval_ms)
         : CrtpTimer(interval_ms)
     {}
@@ -600,7 +615,8 @@ protected:
     // No start/stop calls here: Managed<CrtpBlinky> does both.
 
 public:
-    // Public: CrtpTimer calls it through derived(), from outside this class.
+    /// \brief user-defined tick function
+    /// \details CrtpTimer calls it through derived(), from outside this class.
     bool tick()
     {
         static int n{0};
