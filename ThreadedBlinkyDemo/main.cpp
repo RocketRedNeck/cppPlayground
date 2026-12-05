@@ -1,3 +1,83 @@
+///==============================================================================
+/// Periodic worker-thread timers: VirtualTimer and CrtpTimer
+///==============================================================================
+///
+/// WHAT THEY DO
+///   Each timer owns one worker thread. The thread calls the leaf class's
+///   tick() every interval_ms until the timer is destroyed or tick() returns
+///   false. Typical uses: blinking an LED, a heartbeat or watchdog kick,
+///   polling a sensor or queue, periodic status output. Anything small that
+///   should run on a fixed cadence alongside the main program.
+///
+/// THE PIECES
+///   VirtualTimer / CrtpTimer   The engine: thread, start gate, pacing, stop.
+///                              Two implementations of the same behavior.
+///   VirtualBlinky / CrtpBlinky Example leaf classes. A leaf supplies only
+///                              `bool tick()`: return true to keep going,
+///                              false to stop the timer from inside.
+///   Managed<Leaf>              The only way to create a timer. It is the
+///                              most-derived class, so it starts the worker
+///                              after the whole object is built and stops it
+///                              before any of it is torn down.
+///   SyncOut                    Writes one whole statement to a stream at a
+///                              time, so output from several threads can't
+///                              interleave mid-line.
+///
+/// LIFETIME GUARANTEES (provided by Managed + the start gate)
+///   - tick() never runs before the leaf is fully constructed.
+///   - tick() never runs after the leaf's destructor has begun.
+///   - Destruction returns promptly; it doesn't wait out the interval.
+///   - If a leaf constructor throws, the worker exits without ever ticking,
+///     and nothing hangs.
+///
+/// USAGE RULES
+///   - Create timers only as Managed<Leaf>(args...). Leaf constructors are
+///     protected to enforce this.
+///   - tick() runs with the timer's mutex held, so keep it short.
+///   - signal_ready() and request_stop() can't be called from outside the
+///     class hierarchy; Managed calls them. (Private + friend Managed in
+///     VirtualTimer; protected in CrtpTimer, see the comments there.)
+///   - To stop from inside tick(), return false. (A CRTP leaf can also call
+///     request_stop() from tick(), since it's protected there; that is safe,
+///     because request_stop() detects being called on the worker thread.)
+///     Do NOT destroy the timer from tick(): the destructor would try to
+///     join the calling thread.
+///
+/// VIRTUAL vs CRTP
+///
+///   Aspect                 | VirtualTimer               | CrtpTimer
+///   -----------------------+----------------------------+-----------------------------
+///   tick() dispatch        | Runtime, through the       | Compile time: a direct call,
+///                          | vtable; usually not inlined| can be inlined
+///   Per-object overhead    | One vptr (small next to    | None
+///                          | the thread/mutex/cv)       |
+///   Common base type       | Yes: hold any timer as     | No: each CrtpTimer<X> is a
+///                          | std::unique_ptr<VirtualTimer>| distinct, unrelated type
+///   Delete via base ptr    | Supported (virtual dtor)   | Compile error (protected
+///                          |                            | non-virtual dtor), by design
+///   Code generated         | One copy of the engine     | One copy per leaf type
+///   Implementation can     | Yes (.cpp, stable ABI)     | No, must live in a header
+///   be hidden              |                            |
+///   Missing/misspelled     | Caught at the declaration  | Caught only when a timer is
+///   tick()                 | (`override`)               | instantiated; a static_assert
+///                          |                            | makes it one clear error
+///   If the lifetime rules  | Usually a loud crash       | Silent undefined behavior
+///   are broken anyway      | ("pure virtual call")      |
+///   Guarding against       | Mostly free: an abstract   | Takes deliberate idioms:
+///   misuse                 | base can't be constructed  | private ctor + friend Derived,
+///                          |                            | protected non-virtual dtors
+///   Readability            | Familiar to most C++ devs  | Idiom-heavy; needs explaining
+///
+/// WHICH TO CHOOSE
+///   Virtual: when timers must be stored or passed around through one common
+///   interface (containers of mixed timers, plugins, choosing the type at
+///   runtime, library/ABI boundaries).
+///   CRTP: when the concrete type is known at compile time and you want no
+///   vtable and an inlinable tick(), e.g. embedded targets or a hot tick().
+///   At a 500ms interval the dispatch cost is irrelevant. The choice is about
+///   design (runtime flexibility vs static binding), not speed.
+///==============================================================================
+
 // Standard headers
 #include <atomic>
 #include <chrono>
@@ -67,86 +147,6 @@ private:
     std::ostream& os_;
     std::ostringstream buf_;
 };
-
-//==============================================================================
-// Periodic worker-thread timers: VirtualTimer and CrtpTimer
-//==============================================================================
-//
-// WHAT THEY DO
-//   Each timer owns one worker thread. The thread calls the leaf class's
-//   tick() every interval_ms until the timer is destroyed or tick() returns
-//   false. Typical uses: blinking an LED, a heartbeat or watchdog kick,
-//   polling a sensor or queue, periodic status output. Anything small that
-//   should run on a fixed cadence alongside the main program.
-//
-// THE PIECES
-//   VirtualTimer / CrtpTimer   The engine: thread, start gate, pacing, stop.
-//                              Two implementations of the same behavior.
-//   VirtualBlinky / CrtpBlinky Example leaf classes. A leaf supplies only
-//                              `bool tick()`: return true to keep going,
-//                              false to stop the timer from inside.
-//   Managed<Leaf>              The only way to create a timer. It is the
-//                              most-derived class, so it starts the worker
-//                              after the whole object is built and stops it
-//                              before any of it is torn down.
-//   SyncOut                    Writes one whole statement to a stream at a
-//                              time, so output from several threads can't
-//                              interleave mid-line.
-//
-// LIFETIME GUARANTEES (provided by Managed + the start gate)
-//   - tick() never runs before the leaf is fully constructed.
-//   - tick() never runs after the leaf's destructor has begun.
-//   - Destruction returns promptly; it doesn't wait out the interval.
-//   - If a leaf constructor throws, the worker exits without ever ticking,
-//     and nothing hangs.
-//
-// USAGE RULES
-//   - Create timers only as Managed<Leaf>(args...). Leaf constructors are
-//     protected to enforce this.
-//   - tick() runs with the timer's mutex held, so keep it short.
-//   - signal_ready() and request_stop() can't be called from outside the
-//     class hierarchy; Managed calls them. (Private + friend Managed in
-//     VirtualTimer; protected in CrtpTimer, see the comments there.)
-//   - To stop from inside tick(), return false. (A CRTP leaf can also call
-//     request_stop() from tick(), since it's protected there; that is safe,
-//     because request_stop() detects being called on the worker thread.)
-//     Do NOT destroy the timer from tick(): the destructor would try to
-//     join the calling thread.
-//
-// VIRTUAL vs CRTP
-//
-//   Aspect                 | VirtualTimer               | CrtpTimer
-//   -----------------------+----------------------------+-----------------------------
-//   tick() dispatch        | Runtime, through the       | Compile time: a direct call,
-//                          | vtable; usually not inlined| can be inlined
-//   Per-object overhead    | One vptr (small next to    | None
-//                          | the thread/mutex/cv)       |
-//   Common base type       | Yes: hold any timer as     | No: each CrtpTimer<X> is a
-//                          | std::unique_ptr<VirtualTimer>| distinct, unrelated type
-//   Delete via base ptr    | Supported (virtual dtor)   | Compile error (protected
-//                          |                            | non-virtual dtor), by design
-//   Code generated         | One copy of the engine     | One copy per leaf type
-//   Implementation can     | Yes (.cpp, stable ABI)     | No, must live in a header
-//   be hidden              |                            |
-//   Missing/misspelled     | Caught at the declaration  | Caught only when a timer is
-//   tick()                 | (`override`)               | instantiated; a static_assert
-//                          |                            | makes it one clear error
-//   If the lifetime rules  | Usually a loud crash       | Silent undefined behavior
-//   are broken anyway      | ("pure virtual call")      |
-//   Guarding against       | Mostly free: an abstract   | Takes deliberate idioms:
-//   misuse                 | base can't be constructed  | private ctor + friend Derived,
-//                          |                            | protected non-virtual dtors
-//   Readability            | Familiar to most C++ devs  | Idiom-heavy; needs explaining
-//
-// WHICH TO CHOOSE
-//   Virtual: when timers must be stored or passed around through one common
-//   interface (containers of mixed timers, plugins, choosing the type at
-//   runtime, library/ABI boundaries).
-//   CRTP: when the concrete type is known at compile time and you want no
-//   vtable and an inlinable tick(), e.g. embedded targets or a hot tick().
-//   At a 500ms interval the dispatch cost is irrelevant. The choice is about
-//   design (runtime flexibility vs static binding), not speed.
-//==============================================================================
 
 /// \brief The leaf layer that brackets a timer's working life.
 /// \details Usage:  Managed<VirtualBlinky> vb(500);
